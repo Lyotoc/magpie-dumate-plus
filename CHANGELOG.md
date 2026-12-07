@@ -50,7 +50,7 @@ return join(appData, USER_DATA_DIR_NAME)
 
 ### 验证
 
-- `node --test tests/*.test.mjs`：**924 通过 / 0 失败**（作者的 4 条用例原样保留）
+- `node --test tests/*.test.mjs`：**931 通过 / 0 失败**（作者的 4 条用例原样保留）
 - 维护者另补 `tests/core-desktop-import-platform.test.mjs` 4 条，其中 2 条在修复前实现上**确实变红**
   （已实测：换回 main 的 `desktop-import.mjs` 后 2 失败，换回修复版 4 全过）——
   锁的是「不带参数、进程 env 无 APPDATA/USERPROFILE 时必须仍是绝对路径」这个原 bug 形态，
