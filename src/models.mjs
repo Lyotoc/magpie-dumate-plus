@@ -163,10 +163,23 @@ export function liveEntryOf(row, metaById, snapshotById) {
 
 /**
  * 快照未覆盖、但已确认是聊天模型的 id（显式白名单）。
- * gpt-6-1-sol / gpt-6-2-astra：2026-12-02 live 目录实测存在（issue #1 复现模型），
+ * gpt-6-1-sol / gpt-6-2-astra：2026-12-02 live 目录实测存在（issue #1 复现模型）；
+ * minimax-m4 / glm-54 / qwen4-max 等：2026-12-07 live /models 与客户端 opencode.json 实测存在。
  * 快照 asOf 2026-11-13 未收录；元数据（limit/模态）仍以 live 为准。
  */
-const EXTRA_CHAT_IDS = ["gpt-6-1-sol", "gpt-6-2-astra"]
+const EXTRA_CHAT_IDS = [
+  "gpt-6-1-sol",
+  "gpt-6-2-astra",
+  "gpt-6-sol",
+  "gpt-6-astra",
+  "gpt-5-6-sol",
+  "gpt-5-6-terra",
+  "minimax-m4",
+  "glm-54",
+  "qwen4-max",
+  "ernie-v55-flash-preview",
+  "doubao-seed-2-1-lite",
+]
 
 /** 已知聊天集：快照 22 ∪ opencode 元数据真实 id ∪ 显式白名单。 */
 export function knownChatIds(metaById) {

@@ -195,6 +195,25 @@ test("knownChatIds：快照 ∪ 元数据 ∪ model-text；内部 id 不进", ()
   // 快照未收录的新聊天模型：显式白名单
   assert.equal(ids.has("gpt-6-1-sol"), true)
   assert.equal(ids.has("gpt-6-2-astra"), true)
+  assert.equal(ids.has("minimax-m4"), true)
+  assert.equal(ids.has("glm-54"), true)
+  assert.equal(ids.has("qwen4-max"), true)
+})
+
+test("白名单：minimax-m4 / glm-54 / qwen4-max 在 live 出现即列入（无本地 opencode.json 也保留）", async () => {
+  const f = mockFetch([liveRes([
+    row("minimax-m4", { input: 1_000_000, output: 256_000, modalities: ["text", "image", "video"], thinking: "never" }),
+    row("glm-54", { input: 1_000_000, output: 128_000, modalities: ["text", "image", "video"], thinking: "always" }),
+    row("qwen4-max", { input: 983_000, output: 128_000, modalities: ["text", "image", "video"], thinking: "switchable" }),
+  ])])
+  const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
+  assert.ok(models["minimax-m4"])
+  assert.equal(models["minimax-m4"].limit.output, 256_000)
+  assert.equal(models["minimax-m4"].reasoning, false)
+  assert.ok(models["glm-54"])
+  assert.equal(models["glm-54"].reasoning, true)
+  assert.ok(models["qwen4-max"])
+  assert.equal(models["qwen4-max"].reasoning, true)
 })
 
 test("白名单：gpt-6-1-sol / gpt-6-2-astra 在 live 出现即列入（limit 以 live 为准）", async () => {

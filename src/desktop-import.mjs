@@ -16,16 +16,20 @@ import { existsSync, readFileSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { homedir } from "node:os"
+import { join, posix, win32 } from "node:path"
 import { USER_DATA_DIR_NAME } from "./context.mjs"
 import { buildCookieHeader, decryptDesktopCookies, hasRequiredCookies } from "./cookie.mjs"
 import { findBrowser, cdpBanner, _internal as browserInternal } from "./browser-login.mjs"
 
-/** 客户端数据目录（支持 DUMATE_USER_DATA_DIR 覆盖，与上游实现同口径）。 */
-export function desktopUserDataDir() {
-  if (process.env.DUMATE_USER_DATA_DIR) return process.env.DUMATE_USER_DATA_DIR
-  const appData = process.env.APPDATA || join(process.env.USERPROFILE || "", "AppData", "Roaming")
-  return join(appData, USER_DATA_DIR_NAME)
+/** 客户端数据目录（支持 DUMATE_USER_DATA_DIR 覆盖；兼容 Windows / macOS / Linux）。 */
+export function desktopUserDataDir(platform = process.platform, env = process.env, home = homedir()) {
+  const override = String(env.DUMATE_USER_DATA_DIR ?? "").trim()
+  if (override) return override
+  if (platform === "darwin") return posix.join(home, "Library", "Application Support", USER_DATA_DIR_NAME)
+  if (platform !== "win32") return posix.join(env.XDG_CONFIG_HOME || posix.join(home, ".config"), USER_DATA_DIR_NAME)
+  const appData = env.APPDATA || win32.join(env.USERPROFILE || home, "AppData", "Roaming")
+  return win32.join(appData, USER_DATA_DIR_NAME)
 }
 
 /** 本机是否装着且登录过 DuMate 桌面客户端。 */
