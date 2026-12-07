@@ -3,6 +3,60 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.35
+
+### Linux / macOS 上「从桌面客户端导入」一直失败，模型列表也少了十来个
+
+出处：@Lyotoc 的 PR #10（`e2518d2`）。两个独立的问题，都是**不报错、只静默失效**那种。
+
+**① 桌面数据目录在 Linux / macOS 上退化成相对路径**
+
+`desktopUserDataDir()` 只认 `APPDATA` / `USERPROFILE\AppData\Roaming`：
+
+```js
+// 修复前（main，src/desktop-import.mjs:25）
+const appData = process.env.APPDATA || join(process.env.USERPROFILE || "", "AppData", "Roaming")
+return join(appData, USER_DATA_DIR_NAME)
+```
+
+两个环境变量都拿不到时它拼出的是 **相对路径** `AppData\Roaming\qianfan-desktop-app`。
+不抛错、不告警，只是永远读不到客户端的 `auth.json` —— 用户侧只看到「导入桌面登录」反复失败。
+
+改后按目标平台解析，`DUMATE_USER_DATA_DIR` 仍最高优先：
+
+| 平台 | 目录 |
+|---|---|
+| Windows | `%APPDATA%\qianfan-desktop-app`（无 `APPDATA` 时回落 `%USERPROFILE%\AppData\Roaming\…`） |
+| macOS | `~/Library/Application Support/qianfan-desktop-app` |
+| Linux / 其它 | `$XDG_CONFIG_HOME/qianfan-desktop-app`，缺省 `~/.config/qianfan-desktop-app` |
+
+**② live 目录里新上线的模型被「已知聊天集」挡掉**
+
+`loadModels()` 保留的是 `live ∩ knownChatIds`，而 `knownChatIds` = 22 模型快照 ∪ 本地
+`opencode.json` ∪ 显式白名单。`glm-54` / `gpt-6-sol` / `gpt-6-astra` / `qwen4-max` /
+`minimax-m4` 这些**上游已经返回、但 2026-11-13 快照没有**的 id，只要用户是浏览器登录态
+（没有本地 `opencode.json`）就会被整条过滤掉。
+
+用真实 live `/models`（56 行）跑 `loadModels`，同一份输入：
+
+```text
+修复前（main）：最终列出 24 个    glm-54 / gpt-6-sol / gpt-6-astra / qwen4-max / minimax-m4 全部消失
+修复后（0.1.35）：最终列出 33 个  上述全部列出，limit 与 reasoning 均以 live 为准
+```
+
+白名单补了 9 个已实测存在的 id。**默认可见性策略不变**（用户 2026-12-01 裁定）：
+`dm-auto-model/*`、`ernie-*`、≤200K 上下文档、`gpt-5-6-sol|terra` 仍默认不列，
+只有开「显示全部模型」才出现 —— 这次只是让它们「存在」，没有让它们「默认可见」。
+
+### 验证
+
+- `node --test tests/*.test.mjs`：**924 通过 / 0 失败**（作者的 4 条用例原样保留）
+- 维护者另补 `tests/core-desktop-import-platform.test.mjs` 4 条，其中 2 条在修复前实现上**确实变红**
+  （已实测：换回 main 的 `desktop-import.mjs` 后 2 失败，换回修复版 4 全过）——
+  锁的是「不带参数、进程 env 无 APPDATA/USERPROFILE 时必须仍是绝对路径」这个原 bug 形态，
+  而不是作者用例里那几条逐平台字面量
+- `node scripts/check.mjs` 45 · 0 · 0；`check-docs`、`privacy-scan`、`npm pack --dry-run` 全绿
+
 ## 0.1.34
 
 ### 限流冷却不是设短了 —— 是我们压根没把上游要求的时长传出去
