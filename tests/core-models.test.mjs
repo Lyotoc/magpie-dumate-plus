@@ -238,3 +238,49 @@ test("outputLimitsOf：正整数 output 索引", () => {
   assert.equal(map.has("b"), false)
   assert.equal(map.has("c"), false)
 })
+
+// ── issue #9：目录可见性 ≠ VARIANTS_BY_ID（不要把「模型能选到」归因到档位表）──
+//
+// 报者建议「从 VARIANTS_BY_ID 移除这两个 id」来让它们从选择器消失。实测不成立：
+// VARIANTS_BY_ID 只影响 variants / reasoning 两个字段，**不参与可见性判断**。
+// 真正的可见性来源是 live /models ∩ knownChatIds（后者含 EXTRA_CHAT_IDS 白名单）。
+// 这组测试把「改错地方不会有效果」和「上游撤掉时会自动消失」都锁住，
+// 免得下次有人照着 issue 改一处不影响行为的常量，然后以为修好了。
+
+test("issue #9：VARIANTS_BY_ID 不是可见性闸门 —— 只决定 variants / reasoning", () => {
+  const entry = liveEntryOf(row("gpt-6-1-sol"), {}, {})
+  assert.ok(entry, "live 行合法就必须成条目，与档位表无关")
+  // 档位表提供的只有这两个字段
+  assert.deepEqual(Object.keys(entry.variants ?? {}), ["low", "high", "max"])
+  assert.equal(entry.reasoning, true)
+  // 其余全部来自 live 行
+  assert.equal(entry.id, "gpt-6-1-sol")
+  assert.equal(entry.limit.context, 1_000_000)
+})
+
+test("issue #9：从 VARIANTS_BY_ID 摘掉 id 之后，模型依然出现在目录里（这就是改错地方）", async () => {
+  // 用快照里不存在的 id 模拟「档位表里没有它」的情形：gpt-6-sol 不在 VARIANTS_BY_ID，
+  // 也不在快照里，只有 EXTRA_CHAT_IDS / live 能把它带进来 —— 结果照样列出来。
+  const f = mockFetch([liveRes([row("gpt-6-1-sol"), row("gpt-6-2-astra")])])
+  const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
+  assert.ok(models["gpt-6-1-sol"], "档位表不是可见性来源；移除它不会让模型从选择器消失")
+  assert.ok(models["gpt-6-2-astra"])
+})
+
+test("issue #9：上游撤掉模型时目录自动不再列出（live 是存在性权威）", async () => {
+  // 这是「上游确实撤了」时应有的行为，不需要插件维护一份下架名单。
+  const f = mockFetch([liveRes([row("deepseek-v41-flash")])])
+  const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
+  assert.equal(models["gpt-6-1-sol"], undefined, "live 里没有就不许出现 —— 撤掉是自动生效的")
+  assert.equal(models["gpt-6-2-astra"], undefined)
+  assert.ok(models["deepseek-v41-flash"])
+})
+
+test("issue #9：目录接口整体失败回快照时，也不会凭空列出这两个 id", async () => {
+  // 快照 asOf 2026-11-13 未收录它们（models.default.json 里没有），所以兜底路径也不列。
+  const f = mockFetch([new TypeError("net down")])
+  const models = await loadModels({ ...BASE_ARGS, fetchImpl: f })
+  assert.equal(models["gpt-6-1-sol"], undefined, "快照兜底不许出现未被快照收录的 id")
+  assert.equal(models["gpt-6-2-astra"], undefined)
+  assert.ok(models["deepseek-v41-flash"], "快照里的模型该照常保留")
+})
