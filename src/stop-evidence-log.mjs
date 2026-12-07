@@ -27,6 +27,20 @@ export const MAX_LOG_BYTES = 512 * 1024
 /** 最多保留多少条；到顶上就丢掉最旧的（整体重写，不做行内拼接）。 */
 export const MAX_ENTRIES = 40
 
+/**
+ * 旁路解析缓冲的硬上限（字符数）。
+ *
+ * 正常 SSE 每帧几 KB，`
+
+` 一出现就切走，缓冲常态是个位数 KB。
+ * 4 MiB 是「明显不正常」的阈值：真到这个量级说明这段流根本没有分隔符
+ * （或单帧大得离谱），继续攒只会把内存吃光，而攒下来的东西也解析不出帧。
+ *
+ * 取值依据：实测 16 MB 无分隔符输入会让 heap 峰值涨到 194 MB；
+ * 4 MiB 上限把这部分钉在常数级，且远高于任何真实单帧（最大的 tool 参数帧也只是几十 KB）。
+ */
+export const MAX_PARSE_BUFFER_CHARS = 4 * 1024 * 1024
+
 /** 日志文件路径（只在 `~/.cache/magpie` 下 —— 规矩 ①）。 */
 export function evidenceLogPath() {
   return join(homedir(), ".cache", "magpie", "plugin-store-stopevidence-dumate.jsonl")
@@ -56,6 +70,10 @@ export function tapSkeleton(stream, { onDone } = {}) {
     usageKeys: null,
     badJson: 0,
     nonDataLines: 0,
+    // 解析缓冲溢出过：说明这段流不是正常的 SSE（没有 `\n\n` 分隔符），
+    // 后续帧不再计入，但**透传始终继续**。记下来是为了让读到证据的人知道
+    // 「这份骨架不完整」，而不是把残缺当完整。
+    bufferOverflow: false,
   }
   let buffer = ""
 
@@ -105,6 +123,20 @@ export function tapSkeleton(stream, { onDone } = {}) {
       parseFrame(buffer)
       buffer = ""
     }
+    // ── 解析缓冲的硬上限（issue #7 finding 2 的验收要求）──
+    //
+    // 报者在 #7 里给未来任何响应侧观察器提的验收条件是「必须有界状态」。
+    // 这条对**本模块自己的解析缓冲**同样成立：原来 `drain` 只按 `\n\n` 切帧，
+    // 一段不含分隔符的流会让 buffer 随输入线性增长（实测 16 MB 输入 → heap 峰值 194 MB）。
+    // 那不是 PR #6 独有的问题，是这一段自己的问题，所以在这里补上。
+    //
+    // 处理方式：超上限就**丢掉缓冲并停止计数**，把标志位留在骨架里。
+    // 不做「保留尾部若干字节」——那会让后续帧被切在中间、解析出半条脏帧，
+    // 比直接承认「这段没记全」更糟。**透传不受影响**：字节已经先 enqueue 出去了。
+    if (!sk.bufferOverflow && buffer.length > MAX_PARSE_BUFFER_CHARS) {
+      buffer = ""
+      sk.bufferOverflow = true
+    }
   }
 
   return new ReadableStream({
@@ -118,14 +150,15 @@ export function tapSkeleton(stream, { onDone } = {}) {
           controller.enqueue(value)
           // ② 再旁路解析；任何异常都不许影响已经转发出去的字节
           try {
-            buffer += decoder.decode(value, { stream: true })
+            // 溢出后不再累积 —— 继续 append 就等于没有上限
+            if (!sk.bufferOverflow) buffer += decoder.decode(value, { stream: true })
             drain(false)
           } catch {
             // 解析失败不影响透传
           }
         }
         try {
-          buffer += decoder.decode()
+          if (!sk.bufferOverflow) buffer += decoder.decode()
           drain(true)
         } catch {
           // 同上
@@ -142,6 +175,7 @@ export function tapSkeleton(stream, { onDone } = {}) {
             usage_keys: sk.usageKeys,
             bad_json_frames: sk.badJson,
             non_data_lines: sk.nonDataLines,
+            buffer_overflow: sk.bufferOverflow,
           })
         } catch {
           // 记录失败不许影响响应

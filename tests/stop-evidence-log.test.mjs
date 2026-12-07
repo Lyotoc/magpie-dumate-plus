@@ -17,6 +17,7 @@ import {
   readEvidenceLog,
   buildEvidenceEntry,
   MAX_ENTRIES,
+  MAX_PARSE_BUFFER_CHARS,
 } from "../src/stop-evidence-log.mjs"
 
 function streamOf(chunks) {
@@ -260,4 +261,63 @@ test("门控模型：think 剥离与帧骨架日志可以叠加，且日志记�
       rm(join(process.env.HOME ?? process.env.USERPROFILE, ".cache", "magpie", "plugin-store-stopevidence-dumate.jsonl"), { force: true })
     } catch {}
   }
+})
+
+// ── ⑦ 解析缓冲必须有界（issue #7 finding 2 的验收要求）────────────────
+//
+// 报者在 #7 给「未来任何响应侧观察器」提的验收条件是**必须有界状态**。
+// 这条对本模块自己的解析缓冲同样成立：原实现只按 `\n\n` 切帧，
+// 一段不含分隔符的流会让 buffer 随输入线性增长（实测 16 MB 输入 → heap 峰值 194 MB）。
+// 下面三条把这个上限锁住，同时确认**透传语义完全不变**。
+
+/** 造一个「每块 chunkSize 字节、可选带分隔符」的流。 */
+function bigStream(chunkCount, chunkSize, { separator = false } = {}) {
+  const enc = new TextEncoder()
+  let sent = 0
+  return new ReadableStream({
+    pull(c) {
+      if (sent++ >= chunkCount) {
+        c.close()
+        return
+      }
+      c.enqueue(enc.encode("x".repeat(chunkSize) + (separator ? "\n\n" : "")))
+    },
+  })
+}
+
+/** 读完整条流并拿回骨架。 */
+async function drainForSkeleton(stream) {
+  let skeleton = null
+  const reader = tapSkeleton(stream, { onDone: (s) => { skeleton = s } }).getReader()
+  let bytes = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    bytes += value.length
+  }
+  return { skeleton, bytes }
+}
+
+test("解析缓冲：无分隔符的超大流会溢出，但不吃光内存（状态有界）", async () => {
+  const chunks = 200
+  const size = 64 * 1024 // 200 × 64KB = 12.5 MB，全部不含 \n\n
+  const { skeleton, bytes } = await drainForSkeleton(bigStream(chunks, size))
+  assert.equal(skeleton.buffer_overflow, true, "超过上限必须显式标记，不能静默继续攒")
+  assert.equal(bytes, chunks * size, "透传字节必须完整 —— 上限只作用于旁路缓冲")
+  assert.equal(skeleton.frames, 0, "没有分隔符就解析不出帧")
+})
+
+test("解析缓冲：正常 SSE（每帧都带分隔符）不会被上限误伤", async () => {
+  const chunks = 50
+  const size = 1000 // 50 × 1KB，远低于 4 MiB
+  const { skeleton, bytes } = await drainForSkeleton(bigStream(chunks, size, { separator: true }))
+  assert.equal(skeleton.buffer_overflow, false, "正常 SSE 不许被标记为溢出")
+  assert.equal(bytes, chunks * (size + 2))
+  // 每块是不带 data: 前缀的非空行 → 计入 non_data_lines，证明旁路解析确实在处理
+  assert.equal(skeleton.non_data_lines, chunks)
+})
+
+test("解析缓冲：上限值量级被钉住，防止有人调到不起作用", () => {
+  assert.equal(MAX_PARSE_BUFFER_CHARS, 4 * 1024 * 1024)
+  assert.ok(MAX_PARSE_BUFFER_CHARS <= 16 * 1024 * 1024, "上限再大就起不到有界作用")
 })
