@@ -56,6 +56,9 @@ export function evidenceLogPath() {
  * @param {{ onDone?: (skeleton: object) => void }} [o]
  * @returns {ReadableStream<Uint8Array>}
  */
+/** 非负整数才算数；其它一律 null（区分「上游没给」与「上游给了 0」）。 */
+const nonNegInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null)
+
 export function tapSkeleton(stream, { onDone } = {}) {
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
@@ -68,6 +71,16 @@ export function tapSkeleton(stream, { onDone } = {}) {
     sawDone: false,
     deltaKeyOrder: [],
     usageKeys: null,
+    // usage 的**数值**（issue #27 的建议，2026-12-06）：
+    // 报者的样本里，叙述式 stop 的 completion_tokens 是 218~287，而可见正文只有 30~50 字；
+    // 正常短答则是 13~29。也就是说「模型想了很久却没输出动作」这个特征，
+    // 用 completion/可见正文 的比值比「正文 ≤ N 字」更能区分「想了想就停」和「答得简短」。
+    //
+    // 只记这三个计数 —— 它们是纯数字，不含任何正文/提示词/工具名，隐私口径不变。
+    // 攒够样本就能给出真实分布，而不是继续猜长度阈值（PR #6 就栽在猜上）。
+    usagePromptTokens: null,
+    usageCompletionTokens: null,
+    usageTotalTokens: null,
     badJson: 0,
     nonDataLines: 0,
     // 解析缓冲溢出过：说明这段流不是正常的 SSE（没有 `\n\n` 分隔符），
@@ -108,6 +121,13 @@ export function tapSkeleton(stream, { onDone } = {}) {
       if (typeof delta?.reasoning_content === "string") sk.reasoningChars += delta.reasoning_content.length
       if (choice?.finish_reason) sk.finish = choice.finish_reason
       if (obj?.usage && !sk.usageKeys) sk.usageKeys = Object.keys(obj.usage).sort()
+      // usage 的数值：只取三个整数计数。非整数/缺失一律留 null（不猜、不补 0 ——
+      // 补 0 会让「上游没给」和「上游给了 0」混在一起，样本就没法用了）。
+      if (obj?.usage) {
+        if (sk.usagePromptTokens == null) sk.usagePromptTokens = nonNegInt(obj.usage.prompt_tokens)
+        if (sk.usageCompletionTokens == null) sk.usageCompletionTokens = nonNegInt(obj.usage.completion_tokens)
+        if (sk.usageTotalTokens == null) sk.usageTotalTokens = nonNegInt(obj.usage.total_tokens)
+      }
     }
   }
 
@@ -173,6 +193,9 @@ export function tapSkeleton(stream, { onDone } = {}) {
             saw_done: sk.sawDone,
             delta_key_order: sk.deltaKeyOrder,
             usage_keys: sk.usageKeys,
+            usage_prompt_tokens: sk.usagePromptTokens,
+            usage_completion_tokens: sk.usageCompletionTokens,
+            usage_total_tokens: sk.usageTotalTokens,
             bad_json_frames: sk.badJson,
             non_data_lines: sk.nonDataLines,
             buffer_overflow: sk.bufferOverflow,
