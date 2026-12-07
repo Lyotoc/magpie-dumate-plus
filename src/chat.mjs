@@ -224,11 +224,15 @@ async function mark403LoginBroken(res) {
  * @param {{tokenManager:{getBearer:Function,invalidate:Function}, deviceId?:string, accountId?:string,
  *          creds?:object, getCreds?:()=>Promise<object>, fetchImpl?:Function,
  *          deviceIdFor?:(creds:object)=>string|Promise<string>,
- *          getOutputLimit?:(model:string)=>number|undefined}} o
+ *          getOutputLimit?:(model:string)=>number|undefined,
+ *          getEvidenceLog?:()=>boolean, getEvidenceLogFile?:()=>string|undefined}} o
  *   deviceIdFor：账号级设备解析（虚拟设备默认，index 注入）；优先于固定 deviceId。
+ *   getEvidenceLogFile：日志落盘路径（可选）。生产不传 = 默认 `~/.cache/magpie/…`；
+ *   测试必须显式指到临时目录 —— 否则跑一次测试就会删掉用户攒的真实样本
+ *   （这个坑由报者 @Zey0829 在 issue #5 指出，2026-12-07T08:04）。
  * @returns {(input:string|URL|Request, init?:object)=>Promise<Response>}
  */
-export function createChatFetch({ tokenManager, deviceId, accountId, creds, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, getEvidenceLog } = {}) {
+export function createChatFetch({ tokenManager, deviceId, accountId, creds, getCreds, fetchImpl = fetch, getOutputLimit, deviceIdFor, getEvidenceLog, getEvidenceLogFile } = {}) {
   return async function chatFetch(input, init = {}) {
     const req = input instanceof Request ? input : null
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : req?.url ?? ""
@@ -385,7 +389,19 @@ export function createChatFetch({ tokenManager, deviceId, accountId, creds, getC
           tapSkeleton(out.body, {
             onDone: (skeleton) => {
               try {
-                appendEvidence(buildEvidenceEntry({ requestBody: finalBody, skeleton, model: modelOf(finalBody) }))
+                // 落盘路径可注入：生产不传 = 默认路径；测试传临时目录，
+                // 免得跑测试就把用户攒的真实样本删掉（issue #5，@Zey0829 2026-12-07）。
+                const file = (() => {
+                  try {
+                    return getEvidenceLogFile?.() || undefined
+                  } catch {
+                    return undefined
+                  }
+                })()
+                appendEvidence(
+                  buildEvidenceEntry({ requestBody: finalBody, skeleton, model: modelOf(finalBody) }),
+                  file ? { file } : undefined,
+                )
               } catch {
                 // 记录失败不许影响响应
               }

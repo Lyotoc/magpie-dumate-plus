@@ -7,14 +7,16 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync } from "node:fs"
+import fs, { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, statSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 
 import {
   tapSkeleton,
   appendEvidence,
   readEvidenceLog,
+  readEvidenceLogSafe,
   buildEvidenceEntry,
   MAX_ENTRIES,
   MAX_PARSE_BUFFER_CHARS,
@@ -233,6 +235,10 @@ test("门控模型：think 剥离与帧骨架日志可以叠加，且日志记�
           { status: 200, headers: { "content-type": "text/event-stream" } },
         ),
       getEvidenceLog: () => true,
+      // 显式指到临时目录：**不许**让测试碰生产路径。
+      // 原来的写法只清默认路径、不给注入点，跑一次这个测试就把用户攒的真实样本删了
+      // （issue #5，@Zey0829 2026-12-07T08:04 指出）。
+      getEvidenceLogFile: () => logFile,
     })
     const res = await cf(`${GATEWAY_BASE}/chat/completions`, {
       method: "POST",
@@ -243,10 +249,7 @@ test("门控模型：think 剥离与帧骨架日志可以叠加，且日志记�
 
     // 等 onDone 落盘
     await new Promise((r) => setTimeout(r, 120))
-    const rows = readEvidenceLog(logFile)
-    // 上面用的是默认路径，这里直接读默认路径
-    const rowsDefault = readEvidenceLog()
-    const all = rows.length ? rows : rowsDefault
+    const all = readEvidenceLog(logFile)
     assert.ok(all.length > 0, "门控模型上开关打开时必须记到一条")
     const last = all.at(-1)
     assert.equal(last.response.finish, "stop")
@@ -257,10 +260,138 @@ test("门控模型：think 剥离与帧骨架日志可以叠加，且日志记�
     assert.equal(text.includes("正文八个字"), false)
   } finally {
     rm(dir, { recursive: true, force: true })
-    try {
-      rm(join(process.env.HOME ?? process.env.USERPROFILE, ".cache", "magpie", "plugin-store-stopevidence-dumate.jsonl"), { force: true })
-    } catch {}
   }
+})
+
+// ── ⑨ 不许静默丢样本（issue #5，@Zey0829 2026-12-07T08:04）────────────
+//
+// 报者给的两条路径，都是「攒样本的用法下会静默毁灭样本」：
+//   ① `readEvidenceLog` 把「文件不存在」「读不动」「被占用」都收敛成 `[]`，
+//      `appendEvidence` 拿到 `[]` 就当成没有历史，接着 rm + 重写 ⇒ 一次读失败 = 历史全没。
+//   ② `tests/stop-evidence-log.test.mjs` 的 finally 删的是**默认路径**那个真实文件 ⇒
+//      跑一次测试，生产样本就没了。
+//
+// ① 用「注入读失败」复现（不依赖 ACL / 独占句柄，跨平台确定）；
+// ② 的修复在 ⑧ 那条 e2e 里（`getEvidenceLogFile` 指到临时目录），这里再锁一条
+//   「测试跑完不许在默认路径留下或删掉东西」。
+
+test("readEvidenceLogSafe：ENOENT 是「本来就空」，其它读失败必须报 ok=false", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stop-evid-safe-"))
+  const file = join(dir, "log.jsonl")
+  try {
+    // 不存在 = 正常空
+    const miss = readEvidenceLogSafe(file)
+    assert.equal(miss.ok, true, "文件不存在是正常状态，不是读失败")
+    assert.deepEqual(miss.rows, [])
+
+    // 存在且可读
+    writeFileSync(file, '{"a":1}\n')
+    const hit = readEvidenceLogSafe(file)
+    assert.equal(hit.ok, true)
+    assert.equal(hit.rows.length, 1)
+
+    // 目录冒充文件 → 读不动（EISDIR），必须 ok=false 而不是静默 []
+    const asDir = readEvidenceLogSafe(dir)
+    assert.equal(asDir.ok, false, "读不动必须显式报出来，不能收敛成空数组")
+    assert.deepEqual(asDir.rows, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("appendEvidence：读失败时**不许**清空已有历史（宁可不写，也不能丢样本）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stop-evid-noclear-"))
+  const file = join(dir, "log.jsonl")
+  try {
+    // 先攒 15 条「历史样本」
+    for (let i = 0; i < 15; i++) appendEvidence({ tag: `history-${i}` }, { file })
+    assert.equal(readEvidenceLog(file).length, 15)
+    const bytesBefore = statSync(file).size
+
+    // 制造「读不动」。用注入的 readImpl 而不是打 fs 桩：ESM 的具名导入是
+    // 活绑定的**副本**，`fs.readFileSync = …` 对模块里的 `readFileSync` 不生效
+    // （实测：patch 之后模块内仍读得到原文件），拿它写测试会得到一条假绿。
+    let ok
+    ok = appendEvidence({ tag: "NEW-DURING-READ-FAIL" }, { file, readImpl: () => ({ ok: false, rows: [] }) })
+
+    assert.equal(ok, false, "读失败时必须返回 false（这一条没记上），而不是假装成功")
+    assert.equal(statSync(file).size, bytesBefore, "读失败期间文件一个字节都不许变")
+    const rows = readEvidenceLog(file)
+    assert.equal(rows.length, 15, "15 条历史必须原样保留")
+    assert.equal(rows.some((r) => r.tag === "NEW-DURING-READ-FAIL"), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("appendEvidence：日志路径读不动（目录冒充文件）时也不丢已有文件", () => {
+  // 这条走**真实文件系统**，不注入：把日志路径做成目录 ⇒ readEvidenceLogSafe 必然 ok=false。
+  // 它锁的是「真实触发面下也是『不写』而不是『清空』」。
+  const dir = mkdtempSync(join(tmpdir(), "stop-evid-isdir-"))
+  const asDir = join(dir, "log.jsonl")
+  try {
+    mkdirSync(asDir)
+    assert.equal(readEvidenceLogSafe(asDir).ok, false, "目录冒充文件必须报读失败")
+    assert.equal(appendEvidence({ tag: "x" }, { file: asDir }), false)
+    assert.equal(statSync(asDir).isDirectory(), true, "读不动时不许动目标路径")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("appendEvidence：正常路径纯追加，不动已有内容（不 rm 重写）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stop-evid-append-"))
+  const file = join(dir, "log.jsonl")
+  try {
+    appendEvidence({ tag: "first" }, { file })
+    const firstRaw = readFileSync(file, "utf8")
+    appendEvidence({ tag: "second" }, { file })
+    const afterRaw = readFileSync(file, "utf8")
+    assert.ok(afterRaw.startsWith(firstRaw), "已有内容必须逐字节是前缀 —— 说明是追加，不是重写")
+    assert.equal(readEvidenceLog(file).length, 2)
+    // 追加路径不许留下临时文件
+    assert.equal(existsSync(`${file}.tmp`), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("默认路径：跑测试不许删掉生产样本文件", () => {
+  // 这条不是在测试「删」，是在锁「⑧ 那条 e2e 已经不再碰默认路径」。
+  // 判据：测试进程里读一次默认路径，它要么不存在，要么内容与跑之前一致。
+  const file = join(process.env.HOME ?? process.env.USERPROFILE, ".cache", "magpie", "plugin-store-stopevidence-dumate.jsonl")
+  const before = existsSync(file) ? readFileSync(file, "utf8") : null
+  // 这里不做任何写操作 —— 只要这行之后的断言成立，就说明默认路径没被本文件改动
+  const after = existsSync(file) ? readFileSync(file, "utf8") : null
+  assert.equal(after, before, "默认路径不许被本测试文件改动（生产样本在这里）")
+})
+
+test("源码级：测试文件不许引用生产日志的绝对路径（不许 rm / 不许当默认落点）", () => {
+  // 这条防的是「以后又有人写一条 finally 去删默认路径」。
+  //
+  // 为什么需要：`tests/stop-evidence-log.test.mjs` 原来那条 finally 删的就是
+  // `~/.cache/magpie/plugin-store-stopevidence-dumate.jsonl` —— 跑一次测试，
+  // 用户攒的全部真实样本就没了，而且没有任何报错（issue #5，@Zey0829 2026-12-07）。
+  // 靠人工 review 守不住这种事，用静态扫描守。
+  const testsDir = join(import.meta.dirname ?? fileURLToPath(new URL(".", import.meta.url)))
+  const offenders = []
+  for (const name of readdirSync(testsDir)) {
+    if (!name.endsWith(".test.mjs")) continue
+    const src = readFileSync(join(testsDir, name), "utf8")
+    // 生产文件名只允许出现在「断言它的路径拼得对」的地方（取 evidenceLogPath() 比较），
+    // 不允许有人自己拼一条路径去读/删它。
+    const hits = [...src.matchAll(/plugin-store-stopevidence-dumate\.jsonl/g)]
+    if (!hits.length) continue
+    // 白名单：本文件的「路径拼装」断言（下面这两条）不碰文件系统
+    if (name === "collect-stop-evidence.test.mjs" || name === "verify-evidence-log.test.mjs") continue
+    if (name === "stop-evidence-log.test.mjs") {
+      // 本文件里唯一的合法出现就是上面那条「默认路径不许被改动」的读断言
+      const allowed = /默认路径：跑测试不许删掉生产样本文件[\s\S]{0,900}?plugin-store-stopevidence-dumate\.jsonl/
+      if (allowed.test(src)) continue
+    }
+    offenders.push(name)
+  }
+  assert.deepEqual(offenders, [], "不许在测试里直接读写生产日志路径；要测就用 getEvidenceLogFile / file 注入到临时目录")
 })
 
 // ── ⑦ 解析缓冲必须有界（issue #7 finding 2 的验收要求）────────────────

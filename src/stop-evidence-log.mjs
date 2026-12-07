@@ -14,17 +14,21 @@
 //      正文与推理只记**字数**。
 //
 // 产物：`~/.cache/magpie/plugin-store-stopevidence-dumate.jsonl`，每行一条，
-// 超过上限就截断重来（永不无限增长）。
+// 超过上限才裁剪（永不无限增长；正常路径纯追加，见 `appendEvidence`）。
+//
+// ④ **不许静默丢样本**。读失败不能被当成「本来就没有」，否则一次读失败就抹掉全部历史。
+// 这条是报者 @Zey0829 在 issue #5 指出来的（2026-12-07T08:04），比丢一条更麻烦 ——
+// 丢的时候没人知道，样本数还会被当成真实的发生数。
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 
 import { summarizeRequest } from "../scripts/collect-stop-evidence.mjs"
 
-/** 单文件上限；超了直接删掉重来（这是诊断日志，不是账本）。 */
+/** 单文件上限；超了丢掉最旧的（这是诊断日志，不是账本）。 */
 export const MAX_LOG_BYTES = 512 * 1024
-/** 最多保留多少条；到顶上就丢掉最旧的（整体重写，不做行内拼接）。 */
+/** 最多保留多少条；到顶上就丢掉最旧的（只在真到顶时才重写，正常路径纯追加）。 */
 export const MAX_ENTRIES = 40
 
 /**
@@ -213,51 +217,90 @@ export function tapSkeleton(stream, { onDone } = {}) {
   })
 }
 
-/** 读现有日志（坏行跳过）。 */
-export function readEvidenceLog(file = evidenceLogPath()) {
+/**
+ * 读现有日志，**把「读失败」和「本来就没有」分开**（坏行跳过）。
+ *
+ * 为什么不能只返回数组：调用方（`appendEvidence`）拿到的 `[]` 分不清
+ * 「文件不存在 / 本来就是空的」和「文件读不动」，而后者一旦被当成前者，
+ * 接下来的「读-改-写」就会把没读到的历史整体抹掉 —— 静默丢样本，
+ * 且从结果看和「这段时间没有请求」完全一样，没人会发现。
+ * 这个 bug 由报者 @Zey0829 在 issue #5 指出（2026-12-07T08:04）。
+ *
+ * @returns {{ ok: boolean, rows: object[] }} ok=false 表示**读失败**（不是「空」）
+ */
+export function readEvidenceLogSafe(file = evidenceLogPath()) {
+  let raw
   try {
-    return readFileSync(file, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line)
-        } catch {
-          return null
-        }
-      })
-      .filter(Boolean)
-  } catch {
-    return []
+    raw = readFileSync(file, "utf8")
+  } catch (e) {
+    // ENOENT = 还没写过日志，这是正常状态；其它（EACCES/EBUSY/EIO/EPERM）都是读失败
+    if (e?.code === "ENOENT") return { ok: true, rows: [] }
+    return { ok: false, rows: [] }
   }
+  const rows = raw
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line)
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+  return { ok: true, rows }
+}
+
+/** 读现有日志（坏行跳过）。读失败返回 `[]` —— 只读用途；**写入方请用 `readEvidenceLogSafe`**。 */
+export function readEvidenceLog(file = evidenceLogPath()) {
+  return readEvidenceLogSafe(file).rows
 }
 
 /**
- * 落一条记录。超上限就整体重写成「保留最后 MAX_ENTRIES-1 条 + 新的这条」，
- * 这样文件永远有界，也不会出现半行。
+ * 落一条记录。文件永远有界、不出现半行。
+ *
+ * 两条防丢样本的约束（都是纯正向的成本，没有换来任何代价）：
+ *
+ * ① **读失败不写**。读不动时宁可不记这一条，也不要清空历史 —— 攒样本的用途下，
+ *    「少一条」可以补，「静默全没」补不回来而且看不出来。
+ * ② **正常路径纯追加**（O_APPEND），不 `rm` 再重写。只有真的超上限要裁剪时才读-改-写，
+ *    且裁剪走「写临时文件 → rename 覆盖」，不会出现「删掉了但还没写回」的空窗。
  */
-export function appendEvidence(entry, { file = evidenceLogPath(), maxBytes = MAX_LOG_BYTES } = {}) {
+export function appendEvidence(entry, { file = evidenceLogPath(), maxBytes = MAX_LOG_BYTES, readImpl = readEvidenceLogSafe } = {}) {
   try {
-    let keep = readEvidenceLog(file)
+    const read = readImpl(file)
+    if (!read.ok) return false // ① 读失败：不写，也不动已有内容
+
+    let keep = read.rows
+    const line = JSON.stringify(entry)
+    const lineBytes = (e) => Buffer.byteLength(typeof e === "string" ? e : JSON.stringify(e)) + 1
+    const entryBytes = lineBytes(line)
     let size = 0
     try {
       size = existsSync(file) ? statSync(file).size : 0
     } catch {
-      size = 0
+      return false // 连大小都读不到，按读失败处理
     }
-    // 超字节上限：丢掉最旧的，直到「留下的 + 新的一条」放得下（也永远不超过 MAX_ENTRIES 条）
-    const lineBytes = (e) => Buffer.byteLength(JSON.stringify(e)) + 1
-    const entryBytes = lineBytes(entry)
+
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+
+    // ② 正常路径：纯追加。单次写失败最多丢这一条，绝不会让已有历史消失。
+    if (size + entryBytes <= maxBytes && keep.length < MAX_ENTRIES) {
+      appendFileSync(file, line + "\n", { mode: 0o600 })
+      return true
+    }
+
+    // 只有真的超限才读-改-写：丢掉最旧的，直到「留下的 + 新的一条」放得下
     while (keep.length && (size > maxBytes || keep.length >= MAX_ENTRIES)) {
       size -= lineBytes(keep[0])
       keep.shift()
     }
     keep.push(entry)
     if (keep.length > MAX_ENTRIES) keep = keep.slice(-MAX_ENTRIES)
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    // 整体重写（不做行内追加）—— 文件小、条数少，简单比快更重要
-    rmSync(file, { force: true })
-    appendFileSync(file, keep.map((e) => JSON.stringify(e)).join("\n") + "\n", { mode: 0o600 })
+    // 先写临时文件再原子 rename —— 不 rm 原文件，避免「删了但没写回」的空窗
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, keep.map((e) => JSON.stringify(e)).join("\n") + "\n", { mode: 0o600 })
+    renameSync(tmp, file)
     return true
   } catch {
     return false // 诊断日志写不进去不该影响主流程
