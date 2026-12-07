@@ -42,6 +42,25 @@ test("desktopUserDataDir：DUMATE_USER_DATA_DIR 覆盖优先", () => {
   }
 })
 
+test("desktopUserDataDir：Windows / macOS / Linux 三平台路径解析", () => {
+  assert.equal(
+    desktopUserDataDir("win32", { APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, "C:\\Users\\u"),
+    "C:\\Users\\u\\AppData\\Roaming\\qianfan-desktop-app",
+  )
+  assert.equal(
+    desktopUserDataDir("darwin", {}, "/Users/u"),
+    "/Users/u/Library/Application Support/qianfan-desktop-app",
+  )
+  assert.equal(
+    desktopUserDataDir("linux", {}, "/home/u"),
+    "/home/u/.config/qianfan-desktop-app",
+  )
+  assert.equal(
+    desktopUserDataDir("linux", { XDG_CONFIG_HOME: "/home/u/.xdg" }, "/home/u"),
+    "/home/u/.xdg/qianfan-desktop-app",
+  )
+})
+
 test("hasDesktopLogin / readDesktopProfiles：只读 auth.json + .cookie-key", () => {
   const dir = tmp()
   try {
