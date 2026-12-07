@@ -321,3 +321,61 @@ test("解析缓冲：上限值量级被钉住，防止有人调到不起作用",
   assert.equal(MAX_PARSE_BUFFER_CHARS, 4 * 1024 * 1024)
   assert.ok(MAX_PARSE_BUFFER_CHARS <= 16 * 1024 * 1024, "上限再大就起不到有界作用")
 })
+
+// ── ⑧ usage 数值（issue #27 的建议）──────────────────────────────────
+//
+// 报者最后一条评论给了一个可能比「正文长度」更有区分度的信号：
+// 叙述式 stop 的 completion_tokens 是 218~287 而可见正文只有 30~50 字，
+// 正常短答则是 13~29。可见正文长短分不开这两者，completion/正文 的比值能分。
+// 原来的骨架只记 usage 的**键名**（usage_keys），值被丢了 —— 所以样本攒一万条也还是猜。
+// 这里补上三个计数，并锁住隐私口径不变。
+
+test("usage 数值：三个计数被记下来（能算 completion/正文 比值）", async () => {
+  const stream = streamOf([
+    sse(CONTENT("I'll read a.txt.")),
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 304, completion_tokens: 287, total_tokens: 591 } })}\n\n`,
+    "data: [DONE]\n\n",
+  ])
+  let sk = null
+  await drainForSkeleton(tapSkeleton(stream, { onDone: (s) => { sk = s } }))
+  assert.equal(sk.usage_prompt_tokens, 304)
+  assert.equal(sk.usage_completion_tokens, 287)
+  assert.equal(sk.usage_total_tokens, 591)
+  // 这就是 #27 要的那个比值：可见正文 16 字，completion 287 → 17.9
+  assert.ok(sk.usage_completion_tokens / sk.content_chars > 10, "比值必须显著大于 1 才能区分「想了想就停」")
+})
+
+test("usage 数值：上游没给就留 null，绝不补 0（补 0 会让两类样本混在一起）", async () => {
+  const stream = streamOf([sse(CONTENT("hi"), FINISH("stop"))])
+  let sk = null
+  await drainForSkeleton(tapSkeleton(stream, { onDone: (s) => { sk = s } }))
+  assert.equal(sk.usage_prompt_tokens, null)
+  assert.equal(sk.usage_completion_tokens, null)
+  assert.equal(sk.usage_total_tokens, null)
+})
+
+test("usage 数值：非整数/负数不收（避免把脏值当样本）", async () => {
+  const stream = streamOf([
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: -1, completion_tokens: 1.5, total_tokens: "x" } })}\n\n`,
+    "data: [DONE]\n\n",
+  ])
+  let sk = null
+  await drainForSkeleton(tapSkeleton(stream, { onDone: (s) => { sk = s } }))
+  assert.equal(sk.usage_prompt_tokens, null)
+  assert.equal(sk.usage_completion_tokens, null)
+  assert.equal(sk.usage_total_tokens, null)
+})
+
+test("usage 数值：新增字段不含正文（隐私口径不变）", async () => {
+  const SENTINEL = "SENTINEL_MUST_NOT_LEAK_9f3a"
+  const stream = streamOf([
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: SENTINEL } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 304, completion_tokens: 287, total_tokens: 591 } })}\n\n`,
+    "data: [DONE]\n\n",
+  ])
+  let sk = null
+  await drainForSkeleton(tapSkeleton(stream, { onDone: (s) => { sk = s } }))
+  const text = JSON.stringify(sk)
+  assert.equal(text.includes(SENTINEL), false, "正文不许进骨架")
+  assert.equal(sk.content_chars, SENTINEL.length, "只许记字数")
+})
